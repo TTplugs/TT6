@@ -150,12 +150,12 @@ static const AlgoSpec kAlgos[16] = {
 
 static constexpr int kOpCount = 6;
 static constexpr int kVoiceCount = 8;
-static constexpr uint32_t kMaxMidiEventsPerBlock = 256u;
 
 struct Voice {
   float phase[kOpCount];
   float op_env[kOpCount];
   float op_prev[kOpCount];
+  float op6_older;
   float attack_phase;
   float base_hz;
   float velocity_gain;
@@ -176,6 +176,7 @@ struct Plugin {
   LV2_URID midi_event_urid;
 
   float smooth[kParamCount];
+  const float* feedback_average;
 
   Voice voices[kVoiceCount];
   uint32_t voice_counter;
@@ -284,6 +285,7 @@ static void reset_voice(Voice* v) {
     v->op_env[i] = 0.0f;
     v->op_prev[i] = 0.0f;
   }
+  v->op6_older = 0.0f;
   v->attack_phase = 0.0f;
   v->base_hz = 220.0f;
   v->velocity_gain = 1.0f;
@@ -387,6 +389,7 @@ static void note_on(Plugin* p, int note, float velocity) {
     v->op_env[i] = 1.0f;
     v->op_prev[i] = 0.0f;
   }
+  v->op6_older = 0.0f;
 }
 
 static void note_off(Plugin* p, int note) {
@@ -410,44 +413,38 @@ static void all_notes_off(Plugin* p) {
   }
 }
 
-static uint32_t collect_midi_events(const Plugin* p, MidiEventItem* events, uint32_t max_events, uint32_t nframes) {
-  if (!p || !events || max_events == 0u || !p->midi_in || p->midi_in->atom.size < 8u || nframes == 0u) {
-    return 0u;
+// Atom Sequence has an eight-byte unit/pad header. Advance one padded
+// event at a time, keeping just the next relevant message across frames.
+struct MidiCursor {
+  const uint8_t* next;
+  size_t remaining;
+
+  explicit MidiCursor(const LV2_Atom_Sequence* seq) : next(nullptr), remaining(0) {
+    if (seq && seq->atom.size >= 8u) {
+      next = reinterpret_cast<const uint8_t*>(seq) + sizeof(LV2_Atom) + 8u;
+      remaining = seq->atom.size - 8u;
+    }
   }
 
-  uint32_t count = 0u;
-  LV2_ATOM_SEQUENCE_FOREACH(p->midi_in, ev) {
-    if (count >= max_events) {
-      break;
+  bool take(LV2_URID type, uint32_t frames, MidiEventItem& item) {
+    while (remaining >= sizeof(LV2_Atom_Event)) {
+      const auto* ev = reinterpret_cast<const LV2_Atom_Event*>(next);
+      const size_t padded = (size_t(ev->body.size) + 7u) & ~size_t(7);
+      if (padded > remaining - sizeof(*ev)) return false;
+      const uint8_t* data = next + sizeof(*ev);
+      next += sizeof(*ev) + padded;
+      remaining -= sizeof(*ev) + padded;
+      if (ev->body.size < 3 || (type && ev->body.type != type)) continue;
+      const uint8_t status = data[0] & 0xf0;
+      if (status != 0x80 && status != 0x90 && status != 0xb0) continue;
+      const int64_t frame = ev->time.frames;
+      item.frame = frame <= 0 ? 0u : (frame >= frames ? frames - 1u : uint32_t(frame));
+      memcpy(item.data, data, sizeof(item.data));
+      return true;
     }
-    if (ev->body.size < 3u) {
-      continue;
-    }
-    if (p->midi_event_urid != 0u && ev->body.type != p->midi_event_urid) {
-      continue;
-    }
-
-    const uint8_t* msg = reinterpret_cast<const uint8_t*>(ev + 1);
-    const uint8_t status = msg[0] & 0xF0u;
-    if (status != 0x80u && status != 0x90u && status != 0xB0u) {
-      continue;
-    }
-
-    uint32_t frame = 0u;
-    if (ev->time.frames > 0) {
-      const int64_t f = ev->time.frames;
-      frame = (f >= static_cast<int64_t>(nframes)) ? (nframes - 1u) : static_cast<uint32_t>(f);
-    }
-
-    events[count].frame = frame;
-    events[count].data[0] = msg[0];
-    events[count].data[1] = msg[1];
-    events[count].data[2] = msg[2];
-    ++count;
+    return false;
   }
-
-  return count;
-}
+};
 
 static void dispatch_midi(Plugin* p, const MidiEventItem* ev) {
   if (!p || !ev) return;
@@ -499,7 +496,7 @@ static float render_voice_sample(Voice* v,
                                  float attack_coef,
                                  float sustain,
                                  float release_coef,
-                                 float feedback) {
+                                 float feedback, bool average) {
   if (!v || !v->active) return 0.0f;
 
   if (v->gate) {
@@ -530,10 +527,15 @@ static float render_voice_sample(Voice* v,
       if (mask & (1u << j)) {
         if (j < o) {
           mod_in += op_out[j] * op_level[j] * v->op_env[j];
-        } else if (j == o && o == 5) {
-          mod_in += v->op_prev[5] * feedback;
         }
       }
+    }
+
+    // Every algorithm exposes operator six. This delayed edge is
+    // independent of the forward-only routing mask and local to the voice.
+    if (o == 5 && feedback > 0.0f) {
+      const float delayed = average ? .5f*(v->op_prev[5]+v->op6_older) : v->op_prev[5];
+      mod_in += delayed * feedback;
     }
 
     const float hz = clamp(base_hz * op_ratio[o], 0.1f, sr * 0.45f);
@@ -551,6 +553,7 @@ static float render_voice_sample(Voice* v,
     }
     op_out[o] = zap(finite_or(y, 0.0f));
   }
+  v->op6_older = v->op_prev[5];
   v->op_prev[5] = op_out[5];
 
   float mix = 0.0f;
@@ -636,6 +639,7 @@ static void connect_port(LV2_Handle instance, uint32_t port, void* data) {
     case LFO_DEPTH: p->controls[P_LFO_DEPTH] = static_cast<const float*>(data); break;
     case DRIVE: p->controls[P_DRIVE] = static_cast<const float*>(data); break;
     case GAIN: p->controls[P_GAIN] = static_cast<const float*>(data); break;
+    case 34: p->feedback_average = static_cast<const float*>(data); break;
     case VEL_AMOUNT: p->controls[P_VEL_AMOUNT] = static_cast<const float*>(data); break;
   }
 }
@@ -658,18 +662,19 @@ static void run(LV2_Handle instance, uint32_t n) {
     target[pidx] = quantize_2(clamp(raw, def->min, def->max));
   }
 
-  MidiEventItem midi_events[kMaxMidiEventsPerBlock];
-  const uint32_t midi_count = collect_midi_events(p, midi_events, kMaxMidiEventsPerBlock, n);
-  uint32_t midi_index = 0u;
+  const bool average = p->feedback_average && *p->feedback_average >= 0.5f;
+  MidiCursor midi(p->midi_in);
+  MidiEventItem event{};
+  bool pending = midi.take(p->midi_event_urid, n, event);
 
   float decay_coef[kOpCount] = {0};
   float attack_coef = time_coef_ms(p, p->smooth[P_ATTACK]);
   float release_coef = time_coef_ms(p, p->smooth[P_RELEASE]);
 
   for (uint32_t i = 0; i < n; ++i) {
-    while (midi_index < midi_count && midi_events[midi_index].frame <= i) {
-      dispatch_midi(p, &midi_events[midi_index]);
-      ++midi_index;
+    while (pending && event.frame <= i) {
+      dispatch_midi(p, &event);
+      pending = midi.take(p->midi_event_urid, n, event);
     }
 
     for (uint32_t pidx = 0; pidx < kParamCount; ++pidx) {
@@ -741,7 +746,7 @@ static void run(LV2_Handle instance, uint32_t n) {
                                  attack_coef,
                                  sustain,
                                  release_coef,
-                                 feedback);
+                                 feedback, average);
       if (voice->active) {
         ++live_voices;
       }
