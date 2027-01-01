@@ -489,8 +489,7 @@ static float render_voice_sample(Voice* v,
                                  float sr,
                                  const AlgoSpec& algo,
                                  int mode_idx,
-                                 float base_hz,
-                                 const float op_ratio[kOpCount],
+                                 const float steps[kOpCount],
                                  const float op_level[kOpCount],
                                  const float decay_coef[kOpCount],
                                  float attack_coef,
@@ -523,12 +522,10 @@ static float render_voice_sample(Voice* v,
   for (int o = 0; o < kOpCount; ++o) {
     float mod_in = 0.0f;
     const uint8_t mask = algo.mod_in[o];
-    for (int j = 0; j < kOpCount; ++j) {
-      if (mask & (1u << j)) {
-        if (j < o) {
-          mod_in += op_out[j] * op_level[j] * v->op_env[j];
-        }
-      }
+    // Visit connected, already-rendered operators in ascending order.
+    for (unsigned bits = mask & ((1u<<o)-1); bits; bits &= bits-1) {
+      const int j=__builtin_ctz(bits);
+      mod_in += op_out[j] * op_level[j] * v->op_env[j];
     }
 
     // Every algorithm exposes operator six. This delayed edge is
@@ -538,8 +535,7 @@ static float render_voice_sample(Voice* v,
       mod_in += delayed * feedback;
     }
 
-    const float hz = clamp(base_hz * op_ratio[o], 0.1f, sr * 0.45f);
-    v->phase[o] = wrap_phase(v->phase[o] + kTwoPi * hz / sr);
+    v->phase[o] = wrap_phase(v->phase[o] + steps[o]);
 
     float y;
     if (mode_idx == 0) {
@@ -671,20 +667,37 @@ static void run(LV2_Handle instance, uint32_t n) {
   float attack_coef = time_coef_ms(p, p->smooth[P_ATTACK]);
   float release_coef = time_coef_ms(p, p->smooth[P_RELEASE]);
 
+  // LV2 controls are scalar per block. Keep smoothing sample-accurate until
+  // the original recurrence reaches a fixed point. No epsilon or snapping.
+  // Phase increments depend on frequency and the six ratios. Reuse
+  // only within this block when the ratios are stationary.
+  float last_hz[kVoiceCount]={};
+  float steps[kVoiceCount][kOpCount];
+  float gain_db=0.f, gain=1.f;
+  unsigned moving[kParamCount], active=0;
+  auto advance_control = [&](unsigned pidx) {
+      const ParamDef* def = &kParamDefs[pidx];
+      p->smooth[pidx] += (target[pidx] - p->smooth[pidx]) * smooth_coeff;
+      p->smooth[pidx] = zap(clamp(p->smooth[pidx], def->min, def->max));
+  };
   for (uint32_t i = 0; i < n; ++i) {
     while (pending && event.frame <= i) {
       dispatch_midi(p, &event);
       pending = midi.take(p->midi_event_urid, n, event);
     }
 
-    for (uint32_t pidx = 0; pidx < kParamCount; ++pidx) {
-      const ParamDef* def = &kParamDefs[pidx];
-      p->smooth[pidx] += (target[pidx] - p->smooth[pidx]) * smooth_coeff;
-      p->smooth[pidx] = zap(clamp(p->smooth[pidx], def->min, def->max));
+    if (!i) {
+      for (unsigned j=0; j<kParamCount; ++j) {
+        const float before=p->smooth[j];
+        advance_control(j);
+        if (p->smooth[j]!=before) moving[active++]=j;
+      }
+    } else {
+      for (unsigned j=0; j<active; ++j) advance_control(moving[j]);
     }
 
     /* Recompute time constants every 16 samples for lower CPU. */
-    if ((i & 15u) == 0u) {
+    if (!i || (active && (i & 15u) == 0u)) {
       attack_coef = time_coef_ms(p, p->smooth[P_ATTACK]);
       release_coef = time_coef_ms(p, p->smooth[P_RELEASE]);
       decay_coef[0] = time_coef_ms(p, p->smooth[P_OP1_DECAY]);
@@ -726,8 +739,8 @@ static void run(LV2_Handle instance, uint32_t n) {
 
     p->lfo_phase = wrap_phase(p->lfo_phase + kTwoPi * clamp(p->smooth[P_LFO_RATE], 0.05f, 30.0f) / sr);
     const float lfo_depth = clamp(p->smooth[P_LFO_DEPTH], 0.0f, 1.0f);
-    const float lfo = sinf(p->lfo_phase) * lfo_depth;
-    const float lfo_pitch_mul = semitone_ratio(lfo * 2.0f);  /* +/-2 semitones */
+    const float lfo = lfo_depth ? sinf(p->lfo_phase) * lfo_depth : 0.f;
+    const float lfo_pitch_mul = lfo_depth ? semitone_ratio(lfo * 2.0f) : 1.f;  /* +/-2 semitones */
 
     float mix = 0.0f;
     int live_voices = 0;
@@ -735,12 +748,18 @@ static void run(LV2_Handle instance, uint32_t n) {
       Voice* voice = &p->voices[v];
       if (!voice->active) continue;
       const float voice_hz = clamp(voice->base_hz * lfo_pitch_mul, 1.0f, sr * 0.45f);
+      if (active || last_hz[v]!=voice_hz) {
+        last_hz[v]=voice_hz;
+        for (int o=0;o<kOpCount;++o) {
+          const float hz=clamp(voice_hz*op_ratio[o], 0.1f, sr*0.45f);
+          steps[v][o]=kTwoPi*hz/sr;
+        }
+      }
       mix += render_voice_sample(voice,
                                  sr,
                                  algo,
                                  mode_idx,
-                                 voice_hz,
-                                 op_ratio,
+                                 steps[v],
                                  op_level,
                                  decay_coef,
                                  attack_coef,
@@ -763,7 +782,8 @@ static void run(LV2_Handle instance, uint32_t n) {
       out = soft_clip(out * (1.0f + drive * 8.0f)) / (1.0f + drive * 0.6f);
     }
 
-    out *= db_to_gain(p->smooth[P_GAIN]);
+    if (!i || gain_db!=p->smooth[P_GAIN]) gain=db_to_gain(gain_db=p->smooth[P_GAIN]);
+    out *= gain;
     out = clamp(finite_or(out, 0.0f), -1.0f, 1.0f);
 
     p->out_l[i] = out;

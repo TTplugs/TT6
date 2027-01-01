@@ -6,6 +6,14 @@ Six-operator synth with FM, ring modulation and wavefolding. FBavg selects eithe
 
 > Saved patches with nonzero Feedbk will sound different. Set Feedbk to zero to restore the previous behaviour.
 
+## S2400 CPU1
+
+**[Download TT6 for ARM64](https://github.com/TTplugs/TT6/releases/download/s2400-cpu1/TT6-S2400-CPU1-ARM64.zip)**
+
+The FM engine reuses operator phase steps and skips unused modulation routes. Existing TT6 R1 presets and the TT6 Converter remain compatible.
+
+The ARM64 builds matched the previous release bit for bit in the audio tests at 44.1 and 48 kHz under QEMU. Actual CPU savings depend on the project and have not been measured on the S2400 DSP card.
+
 ## Build and install
 
 On ARM64 Linux, install GNU Make, GCC, G++, pkg-config and the LV2 development headers. Run the following command from a clean checkout.
